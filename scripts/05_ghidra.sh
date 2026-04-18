@@ -43,6 +43,7 @@ INV_SHA_PATH="$TMPDIR/inv_sha_path.tsv"
 DONE_SHA="$TMPDIR/done_sha.txt"
 NEW_JSON="$TMPDIR/layer4_new.json"
 OLD_JSON="$TMPDIR/layer4_old.json"
+ITEM_JSON="$TMPDIR/layer4_item.json"
 
 awk -F, 'NR>1{print $4}' "$INV" | sed '/^$/d' | sort -u > "$INV_PATHS"
 awk -F, 'NR>1{print $1"\t"$4}' "$INV" > "$INV_SHA_PATH"
@@ -55,6 +56,8 @@ else
   : > "$DONE_SHA"
 fi
 
+cp "$OLD_JSON" "$OUT"
+
 merge_outputs() {
   local old_json="$1"
   local new_json="$2"
@@ -64,6 +67,18 @@ merge_outputs() {
     | reduce .[] as $item ({}; .[($item.sha256 // $item.path)] = $item)
     | [.[]]
   ' "$old_json" "$new_json" > "$out_json"
+}
+
+upsert_item() {
+  local out_json="$1"
+  local item_json="$2"
+  local tmp_json="$TMPDIR/layer4_merge.json"
+  jq -s '
+    [.[0][]?, .[1]]
+    | reduce .[] as $item ({}; .[($item.sha256 // $item.path)] = $item)
+    | [.[]]
+  ' "$out_json" "$item_json" > "$tmp_json"
+  mv "$tmp_json" "$out_json"
 }
 
 CANDIDATES=$(
@@ -125,14 +140,22 @@ while IFS= read -r sys; do
     [ "$first" -eq 0 ] && echo "," >> "$NEW_JSON"
     first=0
     jq -c --arg p "$sys" --arg s "$sha" '.path = $p | .sha256 = ((.sha256 // $s))' "$tmp_obj" >> "$NEW_JSON"
+    jq -c --arg p "$sys" --arg s "$sha" '.path = $p | .sha256 = ((.sha256 // $s))' "$tmp_obj" > "$ITEM_JSON"
+    upsert_item "$OUT" "$ITEM_JSON"
     analyzed=$((analyzed + 1))
   else
     echo "no output for $name - see $log" >&2
     [ "$first" -eq 0 ] && echo "," >> "$NEW_JSON"
     first=0
     jq -cn --arg p "$sys" --arg s "$sha" '{path:$p, sha256:$s, verdict:"inconclusive", verdict_reason:"no output from Ghidra script", analysis_errors:["no output from Ghidra script"]}' >> "$NEW_JSON"
+    jq -cn --arg p "$sys" --arg s "$sha" '{path:$p, sha256:$s, verdict:"inconclusive", verdict_reason:"no output from Ghidra script", analysis_errors:["no output from Ghidra script"]}' > "$ITEM_JSON"
+    upsert_item "$OUT" "$ITEM_JSON"
     analyzed=$((analyzed + 1))
   fi
+  if [ -n "$sha" ]; then
+    printf '%s\n' "$sha" >> "$DONE_SHA"
+  fi
+  echo "layer 4: processed $name"
 done <<< "$CANDIDATES"
 
 echo "]" >> "$NEW_JSON"

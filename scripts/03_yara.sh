@@ -6,6 +6,7 @@ INV="${PIPELINE_INVENTORY:-$ROOT/triage/inventory.csv}"
 OUT="$ROOT/results/layer2_yara.json"
 CUSTOM_DIR="$ROOT/rules/yara/custom"
 YARA_DEBUG="${PIPELINE_YARA_DEBUG:-0}"
+YARA_THREADS="${PIPELINE_YARA_THREADS:-8}"
 
 if ! command -v yara >/dev/null 2>&1; then
   echo "yara CLI is required for layer 2" >&2
@@ -100,7 +101,7 @@ while IFS=, read -r sha _ _ sys; do
     continue
   fi
   scanned=$((scanned + 1))
-  out=$(yara -w -s "$RULES_TMP/combined.yar" "$sys" 2>/dev/null || true)
+  out=$(yara -p "$YARA_THREADS" -w -s "$RULES_TMP/combined.yar" "$sys" 2>/dev/null || true)
   matched_rules=$(printf '%s\n' "$out" | awk 'NF>=2 && $1 !~ /^0x[0-9A-Fa-f]+:/ {print $1}' | sort -u)
   match_count=$(printf '%s\n' "$matched_rules" | sed '/^$/d' | wc -l)
   if [ "$match_count" -gt 0 ]; then
@@ -131,4 +132,4 @@ total_count=$(jq 'length' "$OUT")
 if [ "$YARA_DEBUG" = "1" ]; then
   echo "layer2-debug-summary: scanned=$scanned drivers_with_matches=$drivers_with_matches total_rule_matches=$total_rule_matches"
 fi
-echo "layer 2: $new_count new / $skipped skipped / $total_count total (rules: $total_rule_count, custom: $custom_rule_count) -> $OUT"
+echo "layer 2: $new_count new / $skipped skipped / $total_count total (rules: $total_rule_count, custom: $custom_rule_count, threads: $YARA_THREADS) -> $OUT"

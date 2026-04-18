@@ -20,6 +20,7 @@ import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressIterator;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.Listing;
@@ -62,13 +63,23 @@ public class ByovdTriage extends GhidraScript {
         "ZwReadVirtualMemory", "ZwWriteVirtualMemory",
         "memcpy", "RtlCopyMemory", "RtlMoveMemory",
         "READ_PORT_UCHAR", "WRITE_PORT_UCHAR",
-        "READ_PORT_ULONG", "WRITE_PORT_ULONG"
+        "READ_PORT_ULONG", "WRITE_PORT_ULONG",
+        // IRP-proxy disk access: driver builds async read/write IRPs and sends them
+        // directly to a disk device object — equivalent to raw sector R/W without
+        // passing through the filesystem stack.
+        "IoBuildAsynchronousFsdRequest", "IofCallDriver",
+        "ObReferenceObjectByName", "IoGetDeviceObjectPointer"
     ));
 
-    // DRIVER_OBJECT.MajorFunction slot offset for IRP_MJ_DEVICE_CONTROL.
-    //   x64:  MajorFunction @ +0x70, slot 14, ptr size 8 → +0xE0
-    //   x86:  MajorFunction @ +0x38, slot 14, ptr size 4 → +0x70
-    private int dispatchSlotOffset;
+    // DRIVER_OBJECT.MajorFunction slot offsets.
+    //   x64: MajorFunction @ +0x70, ptr size 8 → slot N at 0x70 + N*8
+    //   x86: MajorFunction @ +0x38, ptr size 4 → slot N at 0x38 + N*4
+    //   IRP_MJ_DEVICE_CONTROL = 14 → x64: 0xE0, x86: 0x70
+    //   IRP_MJ_READ           =  3 → x64: 0x88, x86: 0x44
+    //   IRP_MJ_WRITE          =  4 → x64: 0x90, x86: 0x48
+    private int dispatchSlotOffset;     // IRP_MJ_DEVICE_CONTROL slot
+    private int readSlotOffset;         // IRP_MJ_READ slot
+    private int writeSlotOffset;        // IRP_MJ_WRITE slot
     private int pointerSize;
     private boolean is64;
 
@@ -92,6 +103,8 @@ public class ByovdTriage extends GhidraScript {
         pointerSize = program.getDefaultPointerSize();
         is64 = pointerSize == 8;
         dispatchSlotOffset = is64 ? 0xE0 : 0x70;
+        readSlotOffset     = is64 ? 0x88 : 0x44;
+        writeSlotOffset    = is64 ? 0x90 : 0x48;
 
         decomp = new DecompInterface();
         DecompileOptions opts = new DecompileOptions();
@@ -117,7 +130,12 @@ public class ByovdTriage extends GhidraScript {
         Map<String, Object> dispatcher = findDispatcher(driverEntry);
         out.put("dispatcher", dispatcher);
 
-        Map<String, Object> verdict = computeVerdict(devices, dispatcher);
+        // Also scan IRP_MJ_READ and IRP_MJ_WRITE handlers — many disk-access BYOVD
+        // drivers expose raw sector R/W via IRP_MJ_READ/WRITE rather than IOCTLs.
+        List<Map<String, Object>> rwHandlers = findRwHandlers(driverEntry);
+        out.put("rw_handlers", rwHandlers);
+
+        Map<String, Object> verdict = computeVerdict(devices, dispatcher, rwHandlers);
         out.put("verdict", verdict.get("verdict"));
         out.put("verdict_reason", verdict.get("reason"));
         out.put("analysis_errors", analysisErrors);
@@ -230,94 +248,156 @@ public class ByovdTriage extends GhidraScript {
             analysisErrors.add("DriverEntry not found");
             return null;
         }
-        HighFunction hf = decompile(driverEntry);
-        if (hf == null) {
-            analysisErrors.add("failed to decompile DriverEntry");
-            return null;
+
+        // Search DriverEntry first, then any function reachable via a direct flow
+        // reference from its body (handles GsDriverEntry cookie-stub that tail-JMPs
+        // to the real DriverEntry — getCalledFunctions() misses tail jumps, so we
+        // walk the raw reference database instead).
+        List<Function> candidates = new ArrayList<>();
+        candidates.add(driverEntry);
+        try {
+            AddressIterator addrIt = driverEntry.getBody().getAddresses(true);
+            while (addrIt.hasNext()) {
+                for (Reference ref : program.getReferenceManager().getReferencesFrom(addrIt.next())) {
+                    if (!ref.getReferenceType().isFlow()) continue;
+                    Function target = getFunctionAt(ref.getToAddress());
+                    if (target == null) target = getFunctionContaining(ref.getToAddress());
+                    if (target != null && !target.equals(driverEntry)) candidates.add(target);
+                }
+            }
+        } catch (Exception e) {
+            // non-fatal; we still try driverEntry itself
         }
 
-        // Walk PCode ops looking for a STORE where the offset to the base pointer
-        // matches our MajorFunction[IRP_MJ_DEVICE_CONTROL] slot. In practice
-        // Ghidra usually decompiles this as:
-        //   *(qword_ptr)(driverObj + 0xE0) = dispatchFn;
-        Address dispatchAddr = null;
+        for (Function candidate : candidates) {
+            Address dispatchAddr = scanForDispatchStore(candidate);
+            if (dispatchAddr == null) continue;
+
+            Function dispatcher = getFunctionAt(dispatchAddr);
+            if (dispatcher == null) dispatcher = createFunction(dispatchAddr, "DispatchDeviceControl");
+            if (dispatcher == null) {
+                analysisErrors.add("could not materialize dispatcher function at " + dispatchAddr);
+                continue;
+            }
+            Map<String, Object> res = new LinkedHashMap<>();
+            res.put("address", addr(dispatcher.getEntryPoint()));
+            res.put("name", dispatcher.getName());
+            res.put("ioctls", enumerateIoctls(dispatcher));
+            return res;
+        }
+
+        analysisErrors.add("MajorFunction[IRP_MJ_DEVICE_CONTROL] store not found in DriverEntry or its direct callees");
+        return null;
+    }
+
+    // Walk PCode ops of fn looking for a STORE to MajorFunction[IRP_MJ_DEVICE_CONTROL].
+    // Handles both the direct-offset pattern (mov [rcx+0xE0], rax) and the two-step
+    // pattern (lea rax, [rcx+0x70]; mov [rax+0x70], rdx) by accepting either 0xE0
+    // directly or the sum of two chained constant offsets equalling 0xE0.
+    private Address scanForDispatchStore(Function fn) {
+        HighFunction hf = decompile(fn);
+        if (hf == null) return null;
+
         Iterator<PcodeOpAST> ops = hf.getPcodeOps();
         while (ops.hasNext()) {
             PcodeOpAST op = ops.next();
             if (op.getOpcode() != PcodeOp.STORE) continue;
             Varnode dstPtr = op.getInput(1);
             Varnode value  = op.getInput(2);
-            Long off = constantOffsetFromPtr(dstPtr);
-            if (off == null) continue;
-            if (off.intValue() != dispatchSlotOffset) continue;
-            // value should be a constant (address of dispatcher) or something resolvable
-            if (value.isConstant()) {
-                dispatchAddr = toAddr(value.getOffset());
-                break;
-            }
-            // Sometimes the value is a Varnode produced by PTRSUB / PTRADD of the image base.
+            Long off = resolveFullOffset(dstPtr);
+            if (off == null || off.intValue() != dispatchSlotOffset) continue;
+            if (value.isConstant()) return toAddr(value.getOffset());
             Address a = resolveVarnodeToAddress(value);
-            if (a != null) { dispatchAddr = a; break; }
+            if (a != null) return a;
         }
+        return null;
+    }
 
-        if (dispatchAddr == null) {
-            analysisErrors.add("MajorFunction[IRP_MJ_DEVICE_CONTROL] store not found in DriverEntry");
-            return null;
+    // Resolve the total constant offset from a base pointer, recursively walking
+    // through CAST / PTRSUB / INT_ADD / PTRADD chains. Returns the accumulated
+    // constant offset even when the ultimate base is a parameter (def == null).
+    // This handles: CAST(INT_ADD(param, 0xE0)) → 0xE0, and
+    //               lea rax,[rcx+0x70]; mov [rax+0x70],val → 0x70+0x70 = 0xE0.
+    private Long resolveFullOffset(Varnode v) {
+        if (v == null) return null;
+        PcodeOp def = v.getDef();
+        if (def == null) return null;   // base register / parameter — no offset contribution
+        switch (def.getOpcode()) {
+            case PcodeOp.CAST:
+            case PcodeOp.INT_ZEXT:
+            case PcodeOp.INT_SEXT:
+                return resolveFullOffset(def.getInput(0));
+            case PcodeOp.PTRSUB:
+            case PcodeOp.INT_ADD: {
+                Varnode offVn = def.getInput(1);
+                if (!offVn.isConstant()) return null;
+                long off1 = offVn.getOffset();
+                Long base = resolveFullOffset(def.getInput(0));
+                // base==null means input(0) is a raw register with no computable offset — treat as 0
+                return base == null ? off1 : off1 + base;
+            }
+            case PcodeOp.PTRADD: {
+                // PTRADD(ptr, index, elementSize) — byte offset = index * elementSize
+                Varnode indexVn = def.getInput(1);
+                Varnode sizeVn  = def.getInput(2);
+                if (!indexVn.isConstant() || !sizeVn.isConstant()) return null;
+                long off1 = indexVn.getOffset() * sizeVn.getOffset();
+                Long base = resolveFullOffset(def.getInput(0));
+                return base == null ? off1 : off1 + base;
+            }
+            default:
+                return null;
         }
-
-        Function dispatcher = getFunctionAt(dispatchAddr);
-        if (dispatcher == null) {
-            dispatcher = createFunction(dispatchAddr, "DispatchDeviceControl");
-        }
-        if (dispatcher == null) {
-            analysisErrors.add("could not materialize dispatcher function at " + dispatchAddr);
-            return null;
-        }
-
-        Map<String, Object> res = new LinkedHashMap<>();
-        res.put("address", addr(dispatcher.getEntryPoint()));
-        res.put("name", dispatcher.getName());
-        res.put("ioctls", enumerateIoctls(dispatcher));
-        return res;
     }
 
     private List<Map<String, Object>> enumerateIoctls(Function dispatcher) {
         List<Map<String, Object>> ioctls = new ArrayList<>();
-        HighFunction hf = decompile(dispatcher);
-        if (hf == null) {
-            analysisErrors.add("failed to decompile dispatcher");
-            return ioctls;
-        }
 
-        // Strategy: look at every INT_EQUAL / INT_NOTEQUAL / CBRANCH PCode op in the
-        // dispatcher. If one side is a constant matching a plausible IOCTL code
-        // (DeviceType >= 0x22, Function != 0, method bits 0..3), record it.
+        // Scan the dispatcher AND its direct callees (depth 1). Many drivers use a
+        // two-level structure: the outer function dispatches on IRP major type, then
+        // calls an inner function that switches on IOCTL codes.
+        List<Function> scanTargets = new ArrayList<>();
+        scanTargets.add(dispatcher);
+        try {
+            for (Function callee : dispatcher.getCalledFunctions(monitor)) {
+                scanTargets.add(callee);
+            }
+        } catch (Exception ignored) {}
+
         Set<Long> seen = new HashSet<>();
         boolean addedCoarseMappingNote = false;
-        Iterator<PcodeOpAST> ops = hf.getPcodeOps();
-        while (ops.hasNext()) {
-            PcodeOpAST op = ops.next();
-            int oc = op.getOpcode();
-            if (oc != PcodeOp.INT_EQUAL && oc != PcodeOp.INT_NOTEQUAL
-                && oc != PcodeOp.INT_LESS && oc != PcodeOp.INT_SLESS) continue;
-            for (int i = 0; i < op.getNumInputs(); i++) {
-                Varnode v = op.getInput(i);
-                if (!v.isConstant()) continue;
-                long c = v.getOffset() & 0xFFFFFFFFL;
-                if (!looksLikeIoctl(c)) continue;
-                if (!seen.add(c)) continue;
-                Map<String, Object> cell = decodeIoctl(c);
-                // Handler = function containing the comparison. For more precise
-                // per-case handlers, we'd need to follow the CBRANCH target.
-                Address handlerAddr = op.getSeqnum().getTarget();
-                cell.put("handler", addr(handlerAddr));
-                cell.put("reaches_sinks", tracedSinks(dispatcher));
-                if (!addedCoarseMappingNote) {
-                    analysisErrors.add("ioctl-to-handler mapping is coarse; reaches_sinks is traced from dispatcher and may over-approximate per-case reachability");
-                    addedCoarseMappingNote = true;
+
+        for (Function target : scanTargets) {
+            HighFunction hf = decompile(target);
+            if (hf == null) {
+                if (target.equals(dispatcher)) analysisErrors.add("failed to decompile dispatcher");
+                continue;
+            }
+
+            Iterator<PcodeOpAST> ops = hf.getPcodeOps();
+            while (ops.hasNext()) {
+                PcodeOpAST op = ops.next();
+                int oc = op.getOpcode();
+                if (oc != PcodeOp.INT_EQUAL && oc != PcodeOp.INT_NOTEQUAL
+                    && oc != PcodeOp.INT_LESS && oc != PcodeOp.INT_SLESS) continue;
+                for (int i = 0; i < op.getNumInputs(); i++) {
+                    Varnode v = op.getInput(i);
+                    if (!v.isConstant()) continue;
+                    long c = v.getOffset() & 0xFFFFFFFFL;
+                    if (!looksLikeIoctl(c)) continue;
+                    if (!seen.add(c)) continue;
+                    Map<String, Object> cell = decodeIoctl(c);
+                    cell.put("handler", addr(op.getSeqnum().getTarget()));
+                    // Sink BFS is rooted at the function where the IOCTL was found,
+                    // which is more precise than always using the outer dispatcher.
+                    cell.put("reaches_sinks", tracedSinks(target));
+                    if (!addedCoarseMappingNote) {
+                        analysisErrors.add("ioctl-to-handler mapping is coarse; reaches_sinks is traced from the switch function and may over-approximate per-case reachability");
+                        addedCoarseMappingNote = true;
+                    }
+                    cell.put("confidence", confidenceFromCell(cell));
+                    ioctls.add(cell);
                 }
-                cell.put("confidence", confidenceFromCell(cell));
-                ioctls.add(cell);
             }
         }
 
@@ -383,7 +463,7 @@ public class ByovdTriage extends GhidraScript {
             List<Function> next = new ArrayList<>();
             for (Function f : frontier) {
                 if (!seen.add(f)) continue;
-                for (Function callee : f.getCalledFunctions(monitor)) {
+                for (Function callee : flowCallees(f)) {
                     String name = callee.getName();
                     String severity = null;
                     if (HIGH_SINKS.contains(name)) severity = "high";
@@ -410,11 +490,89 @@ public class ByovdTriage extends GhidraScript {
         return results;
     }
 
+    // Returns all distinct functions reachable from fn via a single flow edge
+    // (CALL or JMP/JE/JNE/etc.), using the reference manager so we capture
+    // switch-case bodies reached via conditional jumps — not just CALL targets.
+    private List<Function> flowCallees(Function fn) {
+        Set<Function> out = new HashSet<>();
+        // getCalledFunctions covers explicit CALLs recognized by auto-analysis.
+        try { out.addAll(fn.getCalledFunctions(monitor)); } catch (Exception ignored) {}
+        // Also follow flow references (catches JE/JMP targets that getCalledFunctions misses).
+        try {
+            AddressIterator it = fn.getBody().getAddresses(true);
+            while (it.hasNext()) {
+                for (Reference ref : program.getReferenceManager().getReferencesFrom(it.next())) {
+                    if (!ref.getReferenceType().isFlow()) continue;
+                    Function target = getFunctionAt(ref.getToAddress());
+                    if (target == null) target = getFunctionContaining(ref.getToAddress());
+                    if (target != null && !target.equals(fn)) out.add(target);
+                }
+            }
+        } catch (Exception ignored) {}
+        return new ArrayList<>(out);
+    }
+
+    // Find handlers stored in MajorFunction[IRP_MJ_READ] and MajorFunction[IRP_MJ_WRITE],
+    // run tracedSinks on each, and return the results.
+    private List<Map<String, Object>> findRwHandlers(Function driverEntry) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (driverEntry == null) return out;
+
+        List<Function> candidates = new ArrayList<>();
+        candidates.add(driverEntry);
+        try {
+            AddressIterator addrIt = driverEntry.getBody().getAddresses(true);
+            while (addrIt.hasNext()) {
+                for (Reference ref : program.getReferenceManager().getReferencesFrom(addrIt.next())) {
+                    if (!ref.getReferenceType().isFlow()) continue;
+                    Function target = getFunctionAt(ref.getToAddress());
+                    if (target == null) target = getFunctionContaining(ref.getToAddress());
+                    if (target != null && !target.equals(driverEntry)) candidates.add(target);
+                }
+            }
+        } catch (Exception ignored) {}
+
+        int[] slots  = {readSlotOffset, writeSlotOffset};
+        String[] names = {"IRP_MJ_READ", "IRP_MJ_WRITE"};
+        for (int i = 0; i < slots.length; i++) {
+            final int slot = slots[i];
+            for (Function candidate : candidates) {
+                HighFunction hf = decompile(candidate);
+                if (hf == null) continue;
+                Iterator<PcodeOpAST> ops = hf.getPcodeOps();
+                Address handlerAddr = null;
+                while (ops.hasNext()) {
+                    PcodeOpAST op = ops.next();
+                    if (op.getOpcode() != PcodeOp.STORE) continue;
+                    Long off = resolveFullOffset(op.getInput(1));
+                    if (off == null || off.intValue() != slot) continue;
+                    Varnode val = op.getInput(2);
+                    if (val.isConstant()) { handlerAddr = toAddr(val.getOffset()); break; }
+                    Address a = resolveVarnodeToAddress(val);
+                    if (a != null) { handlerAddr = a; break; }
+                }
+                if (handlerAddr == null) continue;
+                Function handler = getFunctionAt(handlerAddr);
+                if (handler == null) handler = createFunction(handlerAddr, names[i].replace("/", "_"));
+                if (handler == null) continue;
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("irp_type", names[i]);
+                entry.put("address", addr(handlerAddr));
+                entry.put("name", handler.getName());
+                entry.put("sinks", tracedSinks(handler));
+                out.add(entry);
+                break;  // found the slot in this candidate — no need to check others
+            }
+        }
+        return out;
+    }
+
     // ===================================================================
     //  Verdict synthesis
     // ===================================================================
     private Map<String, Object> computeVerdict(List<Map<String, Object>> devices,
-                                                Map<String, Object> dispatcher) {
+                                                Map<String, Object> dispatcher,
+                                                List<Map<String, Object>> rwHandlers) {
         Map<String, Object> v = new LinkedHashMap<>();
         boolean permissive = devices.stream().anyMatch(d ->
             "world_writable".equals(d.get("sddl_verdict"))
@@ -431,22 +589,44 @@ public class ByovdTriage extends GhidraScript {
             return "METHOD_NEITHER".equals(dec.get("method"))
                 && sinks.stream().anyMatch(s -> "high".equals(s.get("severity")));
         });
-        boolean anyHighSink = ioctls.stream().anyMatch(c -> {
+        boolean ioctl_anyHighSink = ioctls.stream().anyMatch(c -> {
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> sinks = (List<Map<String, Object>>) c.get("reaches_sinks");
             return sinks != null && sinks.stream().anyMatch(s -> "high".equals(s.get("severity")));
         });
 
+        // Also count high sinks from IRP_MJ_READ / IRP_MJ_WRITE handlers.
+        boolean rw_anyHighSink = rwHandlers.stream().anyMatch(h -> {
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> sinks = (List<Map<String, Object>>) h.get("sinks");
+            return sinks != null && sinks.stream().anyMatch(s -> "high".equals(s.get("severity")));
+        });
+        boolean rw_anyMediumSink = rwHandlers.stream().anyMatch(h -> {
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> sinks = (List<Map<String, Object>>) h.get("sinks");
+            return sinks != null && sinks.stream().anyMatch(s ->
+                "medium".equals(s.get("severity")) || "high".equals(s.get("severity")));
+        });
+
+        boolean anyHighSink = ioctl_anyHighSink || rw_anyHighSink;
+
         String verdict, reason;
         if (permissive && hasMethodNeitherWithHigh) {
             verdict = "critical";
             reason = "non-admin-accessible device + METHOD_NEITHER IOCTL reaches a high-severity sink";
-        } else if (anyHighSink && !ioctls.isEmpty()) {
+        } else if (anyHighSink && (!ioctls.isEmpty() || !rwHandlers.isEmpty())) {
             verdict = "high";
-            reason = "dispatcher reaches a high-severity sink (admin-only device still BYOVD-usable post-admin)";
-        } else if (dispatcher != null && !ioctls.isEmpty()) {
+            if (rw_anyHighSink && !ioctl_anyHighSink) {
+                reason = "IRP_MJ_READ/WRITE handler reaches a high-severity disk-access sink";
+            } else {
+                reason = "dispatcher reaches a high-severity sink (admin-only device still BYOVD-usable post-admin)";
+            }
+        } else if (rw_anyMediumSink) {
+            verdict = "high";
+            reason = "IRP_MJ_READ/WRITE handler reaches disk-access sinks (raw sector R/W primitive)";
+        } else if ((dispatcher != null && !ioctls.isEmpty()) || !rwHandlers.isEmpty()) {
             verdict = "medium";
-            reason = "dispatcher found but no high-severity sinks reachable within depth 3";
+            reason = "dispatcher or R/W handler found but no high-severity sinks reachable within depth 3";
         } else if (!analysisErrors.isEmpty()) {
             verdict = "inconclusive";
             reason = "analysis incomplete: " + String.join("; ", analysisErrors);

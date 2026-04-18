@@ -35,32 +35,87 @@ def index_by_path(items):
     return {it.get("path"): it for it in items if it.get("path")}
 
 
+def identity_key(item):
+    sha = (item or {}).get("sha256")
+    if sha:
+        return f"sha:{sha}"
+    path = (item or {}).get("path")
+    if path:
+        return f"path:{path}"
+    return None
+
+
+def index_by_identity(items):
+    out = {}
+    for item in items:
+        k = identity_key(item)
+        if k:
+            out[k] = item
+    return out
+
+
 def main():
-    inv = {}
+    inv_by_path = {}
+    inv_by_sha = {}
     if INV.exists():
         with INV.open() as f:
-            inv = {row["path"]: row for row in csv.DictReader(f)}
+            for row in csv.DictReader(f):
+                inv_by_path[row["path"]] = row
+                if row.get("sha256"):
+                    inv_by_sha[row["sha256"]] = row
 
-    l1 = index_by_path(load_json("layer1_imports.json", []))
-    l2 = index_by_path(load_json("layer2_yara.json", []))
-    l3 = index_by_path(load_json("layer3_capa.json", []))
-    l4 = index_by_path(load_json("layer4_ghidra.json", []))
-    auth = index_by_path(load_json("authenticode.json", []))
+    l1 = index_by_identity(load_json("layer1_imports.json", []))
+    l2 = index_by_identity(load_json("layer2_yara.json", []))
+    l3 = index_by_identity(load_json("layer3_capa.json", []))
+    l4 = index_by_identity(load_json("layer4_ghidra.json", []))
+    auth = index_by_identity(load_json("authenticode.json", []))
 
     # Merge per-driver records.
-    paths = set(inv) | set(l1) | set(l2) | set(l3) | set(l4)
+    ids = set(l1) | set(l2) | set(l3) | set(l4) | set(auth)
+    ids |= {f"sha:{sha}" for sha in inv_by_sha.keys()}
+    ids |= {
+        f"path:{path}"
+        for path, row in inv_by_path.items()
+        if not row.get("sha256")
+    }
     drivers = []
-    for p in paths:
+    for driver_id in ids:
+        l1_item = l1.get(driver_id) or {}
+        l2_item = l2.get(driver_id) or {}
+        l3_item = l3.get(driver_id) or {}
+        l4_item = l4.get(driver_id)
+        auth_item = auth.get(driver_id) or {}
+
+        sha = (
+            l1_item.get("sha256")
+            or l2_item.get("sha256")
+            or l3_item.get("sha256")
+            or (l4_item or {}).get("sha256")
+            or auth_item.get("sha256")
+        )
+        path = (
+            l1_item.get("path")
+            or l2_item.get("path")
+            or l3_item.get("path")
+            or (l4_item or {}).get("path")
+            or auth_item.get("path")
+        )
+
+        inv_row = inv_by_sha.get(sha) if sha else None
+        if not inv_row and path:
+            inv_row = inv_by_path.get(path)
+
+        resolved_path = path or (inv_row or {}).get("path", "")
         row = {
-            "path": p,
-            "vendor": (inv.get(p) or {}).get("vendor", "unknown"),
-            "sha256": (inv.get(p) or {}).get("sha256", ""),
-            "l1_score": (l1.get(p) or {}).get("score", 0),
-            "l1_hits": (l1.get(p) or {}).get("hits", {}),
-            "l2_matches": (l2.get(p) or {}).get("matches", ""),
-            "l3_rules": extract_capa_rules(l3.get(p)),
-            "l4": l4.get(p),
-            "auth_status": (auth.get(p) or {}).get("status", ""),
+            "path": resolved_path,
+            "vendor": (inv_row or {}).get("vendor", "unknown"),
+            "sha256": sha or (inv_row or {}).get("sha256", ""),
+            "l1_score": l1_item.get("score", 0),
+            "l1_hits": l1_item.get("hits", {}),
+            "l2_matches": l2_item.get("matches", ""),
+            "l3_rules": extract_capa_rules(l3_item),
+            "l4": l4_item,
+            "auth_status": auth_item.get("status", ""),
         }
         row["verdict"] = classify(row)
         row["risk_score"] = score(row)
@@ -83,6 +138,21 @@ def extract_capa_rules(entry):
                 "host-interaction/hardware/cpu",
                 "host-interaction/memory/map",
                 "host-interaction/process/terminate"))]
+
+
+def count_yara_rule_matches(matches):
+    if not matches:
+        return 0
+    names = set()
+    for line in matches.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        token = line.split()[0]
+        if token.startswith("0x"):
+            continue
+        names.add(token)
+    return len(names)
 
 
 def classify(row):
@@ -210,8 +280,23 @@ def write_report(drivers):
                 f"| {', '.join(sorted(all_sinks))} |")
         lines.append("")
 
-    # ---- Section 3: medium / low / inconclusive ----
-    lines.append("## 3. Medium / Low / Inconclusive (summary)\n")
+    # ---- Section 3: full driver inventory ----
+    lines.append("## 3. All drivers\n")
+    lines.append("Complete inventory view across all verdicts and analysis layers.\n")
+    lines.append("| Driver | Vendor | Verdict | Risk | L1 | L2 rules | L3 rules | L4 analyzed |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    for d in drivers:
+        name = pathlib.Path(d["path"]).name if d["path"] else "<unknown>"
+        l2_count = count_yara_rule_matches(d["l2_matches"])
+        l4_analyzed = "yes" if d["l4"] else "no"
+        lines.append(
+            f"| `{name}` | {d['vendor']} | {d['verdict']} | {d['risk_score']} "
+            f"| {d['l1_score']} | {l2_count} | {len(d['l3_rules'])} | {l4_analyzed} |"
+        )
+    lines.append("")
+
+    # ---- Section 4: medium / low / inconclusive ----
+    lines.append("## 4. Medium / Low / Inconclusive (summary)\n")
     for v in ("medium", "low", "inconclusive"):
         rows = [d for d in drivers if d["verdict"] == v]
         lines.append(f"### {v.capitalize()} — {len(rows)} drivers\n")
@@ -224,16 +309,16 @@ def write_report(drivers):
                 lines.append(f"- _…and {len(rows) - 20} more_")
         lines.append("")
 
-    # ---- Section 4: coverage stats ----
-    lines.append("## 4. Coverage\n")
+    # ---- Section 5: coverage stats ----
+    lines.append("## 5. Coverage\n")
     lines.append(f"- Layer 1 (imports): {sum(1 for d in drivers if d['l1_score'] > 0)}/{len(drivers)} drivers with hits")
     lines.append(f"- Layer 2 (YARA):    {sum(1 for d in drivers if d['l2_matches'])}/{len(drivers)} drivers with matches")
     lines.append(f"- Layer 3 (capa):    {sum(1 for d in drivers if d['l3_rules'])}/{len(drivers)} drivers with driver-relevant rules")
     lines.append(f"- Layer 4 (Ghidra):  {sum(1 for d in drivers if d['l4'])}/{len(drivers)} drivers analyzed")
     lines.append("")
 
-    # ---- Section 5: caveats ----
-    lines.append("## 5. Caveats\n")
+    # ---- Section 6: caveats ----
+    lines.append("## 6. Caveats\n")
     lines.append("- Layer 4 sink reachability is a forward call-graph BFS to depth 3. "
                  "It does **not** confirm attacker-controlled data reaches the sink — "
                  "only that the sink is called somewhere downstream of the dispatcher. "

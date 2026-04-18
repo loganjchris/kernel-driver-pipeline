@@ -23,14 +23,42 @@ Put drivers anywhere under `pipeline/triage/`, for example:
 From `pipeline/scripts/`:
 
 ```bash
+./07_run_all.sh
+```
+
+This all-in-one runner:
+
+- checks bootstrap artifacts and runs `00_bootstrap.sh` if needed
+- runs the pipeline in order
+- resumes by `sha256` so already-analyzed drivers are skipped per layer
+
+To force reanalysis of a single driver file, run:
+
+```bash
+./08_reanalyze_one.sh ../triage/test.sys
+```
+
+This removes that target from cached layer outputs, reruns layers 1-6 for just that file, then regenerates `results/report.md`.
+
+To validate custom YARA recall across all staged triage drivers:
+
+```bash
+./09_yara_validate_recall.sh
+```
+
+This reports total drivers, matched drivers, recall percentage, per-rule hit counts, and unmatched samples.
+
+Manual sequence (equivalent):
+
+```bash
 bash 00_bootstrap.sh
 bash 01_inventory.sh
-../tools/venv/bin/python 02_imports.py
+"$(realpath ../tools/venv/bin/python)" 02_imports.py
 bash 03_yara.sh
 bash 04_capa.sh
 bash 05_ghidra.sh
 bash 06_authenticode.sh
-../tools/venv/bin/python 99_aggregate.py
+"$(realpath ../tools/venv/bin/python)" 99_aggregate.py
 ```
 
 ## Outputs
@@ -47,3 +75,4 @@ bash 06_authenticode.sh
 - Layer 4 consumes Layers 1-3 outputs to select candidates.
 - `99_aggregate.py` merges available outputs; missing optional outputs are handled.
 - Check `pipeline/results/layer4_logs/` for per-driver Ghidra run logs.
+- Layer outputs now include `sha256` and merge incrementally so repeated runs avoid reprocessing.

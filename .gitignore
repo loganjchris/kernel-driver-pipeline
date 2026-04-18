@@ -1,0 +1,25 @@
+__pycache__/
+*.pyc
+
+# Common local files
+.DS_Store
+*.swp
+*.swo
+
+# Tool installs and cloned rulesets
+tools/
+rules/yara/elastic/
+rules/yara/signature-base/
+rules/yara/yara-rules/
+
+# Generated inventory and analysis artifacts
+triage/inventory.csv
+triage/*.sys
+triage/**/*.sys
+results/*.json
+results/*.md
+results/layer4_logs/
+results/*.tmp
+
+# Temporary files
+*.tmp

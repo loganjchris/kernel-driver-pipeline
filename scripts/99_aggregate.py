@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Aggregate all pipeline layer outputs into a ranked Markdown report.
+
+Output sections:
+  1. Critical / High findings table (driver → vulnerable functions)
+  2. Full driver → sinks list (every analyzed driver with any sink reached)
+  3. Medium / Low (summary counts)
+  4. Per-layer coverage stats
+  5. Methodology & caveats
+"""
+import csv
+import json
+import pathlib
+from collections import defaultdict
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+RESULTS = ROOT / "results"
+INV = ROOT / "triage" / "inventory.csv"
+OUT = RESULTS / "report.md"
+
+VERDICT_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "inconclusive": 4}
+
+
+def load_json(name, default):
+    p = RESULTS / name
+    if not p.exists():
+        return default
+    try:
+        return json.loads(p.read_text())
+    except Exception:
+        return default
+
+
+def index_by_path(items):
+    return {it.get("path"): it for it in items if it.get("path")}
+
+
+def main():
+    inv = {}
+    if INV.exists():
+        with INV.open() as f:
+            inv = {row["path"]: row for row in csv.DictReader(f)}
+
+    l1 = index_by_path(load_json("layer1_imports.json", []))
+    l2 = index_by_path(load_json("layer2_yara.json", []))
+    l3 = index_by_path(load_json("layer3_capa.json", []))
+    l4 = index_by_path(load_json("layer4_ghidra.json", []))
+    auth = index_by_path(load_json("authenticode.json", []))
+
+    # Merge per-driver records.
+    paths = set(inv) | set(l1) | set(l2) | set(l3) | set(l4)
+    drivers = []
+    for p in paths:
+        row = {
+            "path": p,
+            "vendor": (inv.get(p) or {}).get("vendor", "unknown"),
+            "sha256": (inv.get(p) or {}).get("sha256", ""),
+            "l1_score": (l1.get(p) or {}).get("score", 0),
+            "l1_hits": (l1.get(p) or {}).get("hits", {}),
+            "l2_matches": (l2.get(p) or {}).get("matches", ""),
+            "l3_rules": extract_capa_rules(l3.get(p)),
+            "l4": l4.get(p),
+            "auth_status": (auth.get(p) or {}).get("status", ""),
+        }
+        row["verdict"] = classify(row)
+        row["risk_score"] = score(row)
+        row["vuln_functions"] = extract_vuln_functions(row["l4"])
+        drivers.append(row)
+
+    drivers.sort(key=lambda r: (VERDICT_ORDER.get(r["verdict"], 9), -r["risk_score"]))
+
+    write_report(drivers)
+    print(f"report → {OUT}")
+
+
+def extract_capa_rules(entry):
+    if not entry:
+        return []
+    rules = (entry.get("capa") or {}).get("rules") or {}
+    return [k for k in rules.keys()
+            if any(ns in k for ns in (
+                "host-interaction/driver",
+                "host-interaction/hardware/cpu",
+                "host-interaction/memory/map",
+                "host-interaction/process/terminate"))]
+
+
+def classify(row):
+    """Combine Layer 4 verdict (if present) with L1/L2/L3 signals."""
+    if row["l4"] and row["l4"].get("verdict"):
+        return row["l4"]["verdict"]
+    # No Layer 4 coverage — fall back to signal-count heuristic.
+    signals = 0
+    if row["l1_score"] >= 20: signals += 2
+    elif row["l1_score"] >= 10: signals += 1
+    if row["l3_rules"]: signals += 1
+    if row["l2_matches"] and ("BYOVD_" in row["l2_matches"] or "Driver_" in row["l2_matches"]):
+        signals += 1
+    return {0: "low", 1: "low", 2: "medium", 3: "high", 4: "high"}.get(signals, "high")
+
+
+def score(row):
+    s = 2 * row["l1_score"]
+    s += 3 * len(row["l3_rules"])
+    if row["l2_matches"]:
+        s += 2 * row["l2_matches"].count("BYOVD_")
+        s += row["l2_matches"].count("Driver_")
+    if row["l4"]:
+        ioctls = ((row["l4"].get("dispatcher") or {}).get("ioctls") or [])
+        for c in ioctls:
+            sinks = c.get("reaches_sinks") or []
+            s += 5 * sum(1 for x in sinks if x.get("severity") == "high")
+            s += 2 * sum(1 for x in sinks if x.get("severity") == "medium")
+        for d in row["l4"].get("devices") or []:
+            if d.get("sddl_verdict") == "world_writable": s += 10
+            elif d.get("sddl_verdict") == "authenticated_users": s += 5
+    return s
+
+
+def extract_vuln_functions(l4):
+    """Return a list of {handler_addr, ioctl_code, method, sinks[]} tuples
+    describing specific functions in this driver that are potentially exploitable."""
+    if not l4 or not l4.get("dispatcher"):
+        return []
+    out = []
+    disp = l4["dispatcher"]
+    for ioctl in disp.get("ioctls") or []:
+        sinks = ioctl.get("reaches_sinks") or []
+        if not sinks:
+            continue
+        out.append({
+            "handler": ioctl.get("handler"),
+            "ioctl_code": ioctl.get("code"),
+            "method": (ioctl.get("decoded") or {}).get("method"),
+            "access": (ioctl.get("decoded") or {}).get("access"),
+            "confidence": ioctl.get("confidence"),
+            "sinks": [{"name": s.get("sink"),
+                       "severity": s.get("severity"),
+                       "at": s.get("at"),
+                       "reached_from": s.get("reached_from")}
+                      for s in sinks],
+        })
+    # Also include dispatcher itself if found.
+    return out
+
+
+def write_report(drivers):
+    lines = []
+    lines.append("# Driver BYOVD Analysis Report\n")
+    lines.append(f"Total drivers analyzed: **{len(drivers)}**\n")
+    counts = defaultdict(int)
+    for d in drivers:
+        counts[d["verdict"]] += 1
+    lines.append(
+        "Verdict breakdown: "
+        + " · ".join(f"**{v}**: {counts[v]}" for v in
+                     ("critical", "high", "medium", "low", "inconclusive"))
+        + "\n")
+
+    # ---- Section 1: Critical + High with per-driver vulnerable function list ----
+    lines.append("## 1. Critical & High — drivers with potentially vulnerable functions\n")
+    hits = [d for d in drivers if d["verdict"] in ("critical", "high") and d["vuln_functions"]]
+    if not hits:
+        lines.append("_None found._\n")
+    else:
+        for d in hits:
+            lines.append(f"### `{pathlib.Path(d['path']).name}`  — **{d['verdict'].upper()}**  (risk {d['risk_score']})\n")
+            lines.append(f"- Path: `{d['path']}`")
+            lines.append(f"- Vendor: `{d['vendor']}`")
+            lines.append(f"- SHA256: `{d['sha256']}`")
+            devs = (d["l4"] or {}).get("devices") or []
+            if devs:
+                lines.append("- Devices:")
+                for dev in devs:
+                    lines.append(f"  - `{dev.get('device_name') or '?'}` "
+                                 f"symlink=`{dev.get('symlink') or '-'}` "
+                                 f"sddl=`{dev.get('sddl') or '-'}` "
+                                 f"(**{dev.get('sddl_verdict')}**)")
+            lines.append(f"- Verdict reason: {(d['l4'] or {}).get('verdict_reason','-')}")
+            lines.append("")
+            lines.append("| IOCTL code | Method | Handler | Confidence | Sinks reached |")
+            lines.append("|---|---|---|---|---|")
+            for fn in d["vuln_functions"]:
+                sinks_str = ", ".join(
+                    f"{s['name']} (**{s['severity']}**@{s['at']}, via `{s['reached_from']}`)"
+                    for s in fn["sinks"])
+                lines.append(
+                    f"| `{fn['ioctl_code']}` | {fn['method']} | `{fn['handler']}` "
+                    f"| {fn['confidence']} | {sinks_str} |")
+            lines.append("")
+
+    # ---- Section 2: full driver → sink map (every driver where L4 found any sink) ----
+    lines.append("## 2. Driver → reached-sink index\n")
+    lines.append("Every driver where Layer 4 found at least one dangerous sink reachable "
+                 "from the IOCTL dispatcher, sorted by risk score.\n")
+    any_sink = [d for d in drivers if d["vuln_functions"]]
+    if not any_sink:
+        lines.append("_No drivers had any reachable dangerous sinks._\n")
+    else:
+        lines.append("| Driver | Vendor | Verdict | Risk | Unique sinks |")
+        lines.append("|---|---|---|---|---|")
+        for d in any_sink:
+            all_sinks = set()
+            for fn in d["vuln_functions"]:
+                for s in fn["sinks"]:
+                    all_sinks.add(f"{s['name']}({s['severity']})")
+            lines.append(
+                f"| `{pathlib.Path(d['path']).name}` | {d['vendor']} "
+                f"| {d['verdict']} | {d['risk_score']} "
+                f"| {', '.join(sorted(all_sinks))} |")
+        lines.append("")
+
+    # ---- Section 3: medium / low / inconclusive ----
+    lines.append("## 3. Medium / Low / Inconclusive (summary)\n")
+    for v in ("medium", "low", "inconclusive"):
+        rows = [d for d in drivers if d["verdict"] == v]
+        lines.append(f"### {v.capitalize()} — {len(rows)} drivers\n")
+        if rows:
+            for d in rows[:20]:
+                lines.append(f"- `{pathlib.Path(d['path']).name}` "
+                             f"(vendor={d['vendor']}, L1={d['l1_score']}, "
+                             f"L3={len(d['l3_rules'])}, risk={d['risk_score']})")
+            if len(rows) > 20:
+                lines.append(f"- _…and {len(rows) - 20} more_")
+        lines.append("")
+
+    # ---- Section 4: coverage stats ----
+    lines.append("## 4. Coverage\n")
+    lines.append(f"- Layer 1 (imports): {sum(1 for d in drivers if d['l1_score'] > 0)}/{len(drivers)} drivers with hits")
+    lines.append(f"- Layer 2 (YARA):    {sum(1 for d in drivers if d['l2_matches'])}/{len(drivers)} drivers with matches")
+    lines.append(f"- Layer 3 (capa):    {sum(1 for d in drivers if d['l3_rules'])}/{len(drivers)} drivers with driver-relevant rules")
+    lines.append(f"- Layer 4 (Ghidra):  {sum(1 for d in drivers if d['l4'])}/{len(drivers)} drivers analyzed")
+    lines.append("")
+
+    # ---- Section 5: caveats ----
+    lines.append("## 5. Caveats\n")
+    lines.append("- Layer 4 sink reachability is a forward call-graph BFS to depth 3. "
+                 "It does **not** confirm attacker-controlled data reaches the sink — "
+                 "only that the sink is called somewhere downstream of the dispatcher. "
+                 "Confirm by hand per `DRIVER_ANALYSIS_PIPELINE_PLAN.md`, §Layer 4 / Manual confirmation workflow.")
+    lines.append("- `attacker_controlled_args: unknown` in Layer 4 output means taint tracking was not performed; "
+                 "manual review required.")
+    lines.append("- Drivers with `inconclusive` verdicts failed one or more analysis steps "
+                 "(unsupported format, indirect dispatch, decompiler timeout). "
+                 "Check `results/layer4_logs/<driver>.log` for details.")
+    lines.append("- Admin-only SDDLs still matter: a driver with a dangerous IOCTL is BYOVD-usable "
+                 "once an attacker has admin, which is the standard BYOVD threat model.")
+
+    OUT.write_text("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    main()

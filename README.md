@@ -32,6 +32,22 @@ This all-in-one runner:
 - runs the pipeline in order
 - resumes by `sha256` so already-analyzed drivers are skipped per layer
 
+Concurrency defaults:
+
+- Layer 3 (`04_capa.sh`) runs up to 8 drivers concurrently by default (`PIPELINE_CAPA_THREADS=8`).
+- Layer 4 (`05_ghidra.sh`) runs up to 8 drivers concurrently by default (`PIPELINE_GHIDRA_THREADS=8`).
+- For deterministic single-worker behavior, set either value to `1`.
+
+Examples:
+
+```bash
+PIPELINE_CAPA_THREADS=8 bash 04_capa.sh
+PIPELINE_GHIDRA_THREADS=8 bash 05_ghidra.sh
+PIPELINE_CAPA_THREADS=1 PIPELINE_GHIDRA_THREADS=1 ./07_run_all.sh
+```
+
+Both layers use single-writer output merges, so cancelling a run and rerunning is safe: completed drivers remain in layer JSON and are skipped on resume.
+
 To force reanalysis of a single driver file, run:
 
 ```bash

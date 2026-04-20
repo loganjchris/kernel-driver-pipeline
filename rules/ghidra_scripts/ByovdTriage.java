@@ -51,35 +51,63 @@ public class ByovdTriage extends GhidraScript {
 
     // ----- sink taxonomy (keep in sync with Layer 1 taxonomy) -----
     private static final Set<String> HIGH_SINKS = new HashSet<>(Arrays.asList(
+        // Physical memory / MMIO mapping
         "MmMapIoSpace", "MmMapIoSpaceEx", "HalTranslateBusAddress",
         "MmCopyMemory", "MmGetPhysicalAddress", "MmGetVirtualForPhysical",
+        "MmAllocateContiguousMemory", "MmAllocateContiguousMemorySpecifyCache",
+        "MmAllocateContiguousMemorySpecifyCacheNode",
+        // Cross-process virtual memory
         "MmCopyVirtualMemory", "ZwMapViewOfSection",
+        // MSR / control register access (firmware/hypervisor attacks)
         "__writemsr", "__readmsr",
-        "__writecr0", "__writecr3", "__writecr4"
+        "__writecr0", "__writecr3", "__writecr4",
+        // Arbitrary kernel code execution primitives
+        "ZwLoadDriver", "NtLoadDriver",
+        "KeInsertQueueApc", "KeInitializeApc",
+        "PsCreateSystemThread"
     ));
     private static final Set<String> MEDIUM_SINKS = new HashSet<>(Arrays.asList(
-        "PsLookupProcessByProcessId", "ZwTerminateProcess",
-        "KeAttachProcess", "ObOpenObjectByPointer",
+        // Process / thread targeting
+        "PsLookupProcessByProcessId", "PsLookupThreadByThreadId",
+        "ZwTerminateProcess", "ZwOpenProcess", "ZwOpenThread",
+        "KeAttachProcess", "KeStackAttachProcess",
+        "ObOpenObjectByPointer", "ObReferenceObjectByPointer",
+        // Cross-process R/W
         "ZwReadVirtualMemory", "ZwWriteVirtualMemory",
+        "ZwAllocateVirtualMemory", "ZwProtectVirtualMemory",
+        // Raw memory copy
         "memcpy", "RtlCopyMemory", "RtlMoveMemory",
+        // Port I/O
         "READ_PORT_UCHAR", "WRITE_PORT_UCHAR",
+        "READ_PORT_USHORT", "WRITE_PORT_USHORT",
         "READ_PORT_ULONG", "WRITE_PORT_ULONG",
+        // MDL-based usermode↔kernel mapping
+        "IoAllocateMdl", "MmProbeAndLockPages",
+        "MmMapLockedPagesSpecifyCache", "MmMapLockedPages",
         // IRP-proxy disk access: driver builds async read/write IRPs and sends them
         // directly to a disk device object — equivalent to raw sector R/W without
         // passing through the filesystem stack.
         "IoBuildAsynchronousFsdRequest", "IofCallDriver",
-        "ObReferenceObjectByName", "IoGetDeviceObjectPointer"
+        // Device/object lookup (prerequisite for most attacks)
+        "ObReferenceObjectByName", "IoGetDeviceObjectPointer",
+        // Token / privilege manipulation
+        "PsReferencePrimaryToken", "ZwAdjustPrivilegesToken",
+        "ZwOpenProcessTokenEx", "ZwSetInformationProcess",
+        // Registry manipulation (persistence)
+        "ZwOpenKey", "ZwCreateKey", "ZwSetValueKey"
     ));
 
     // DRIVER_OBJECT.MajorFunction slot offsets.
     //   x64: MajorFunction @ +0x70, ptr size 8 → slot N at 0x70 + N*8
     //   x86: MajorFunction @ +0x38, ptr size 4 → slot N at 0x38 + N*4
-    //   IRP_MJ_DEVICE_CONTROL = 14 → x64: 0xE0, x86: 0x70
-    //   IRP_MJ_READ           =  3 → x64: 0x88, x86: 0x44
-    //   IRP_MJ_WRITE          =  4 → x64: 0x90, x86: 0x48
-    private int dispatchSlotOffset;     // IRP_MJ_DEVICE_CONTROL slot
-    private int readSlotOffset;         // IRP_MJ_READ slot
-    private int writeSlotOffset;        // IRP_MJ_WRITE slot
+    //   IRP_MJ_DEVICE_CONTROL          = 14 (0xE) → x64: 0xE0, x86: 0x70
+    //   IRP_MJ_INTERNAL_DEVICE_CONTROL = 15 (0xF) → x64: 0xE8, x86: 0x74
+    //   IRP_MJ_READ                    =  3       → x64: 0x88, x86: 0x44
+    //   IRP_MJ_WRITE                   =  4       → x64: 0x90, x86: 0x48
+    private int dispatchSlotOffset;         // IRP_MJ_DEVICE_CONTROL slot
+    private int internalDispatchSlotOffset; // IRP_MJ_INTERNAL_DEVICE_CONTROL slot
+    private int readSlotOffset;             // IRP_MJ_READ slot
+    private int writeSlotOffset;            // IRP_MJ_WRITE slot
     private int pointerSize;
     private boolean is64;
 
@@ -102,9 +130,10 @@ public class ByovdTriage extends GhidraScript {
 
         pointerSize = program.getDefaultPointerSize();
         is64 = pointerSize == 8;
-        dispatchSlotOffset = is64 ? 0xE0 : 0x70;
-        readSlotOffset     = is64 ? 0x88 : 0x44;
-        writeSlotOffset    = is64 ? 0x90 : 0x48;
+        dispatchSlotOffset         = is64 ? 0xE0 : 0x70;
+        internalDispatchSlotOffset = is64 ? 0xE8 : 0x74;
+        readSlotOffset             = is64 ? 0x88 : 0x44;
+        writeSlotOffset            = is64 ? 0x90 : 0x48;
 
         decomp = new DecompInterface();
         DecompileOptions opts = new DecompileOptions();
@@ -130,12 +159,19 @@ public class ByovdTriage extends GhidraScript {
         Map<String, Object> dispatcher = findDispatcher(driverEntry);
         out.put("dispatcher", dispatcher);
 
-        // Also scan IRP_MJ_READ and IRP_MJ_WRITE handlers — many disk-access BYOVD
-        // drivers expose raw sector R/W via IRP_MJ_READ/WRITE rather than IOCTLs.
+        // Scan IRP_MJ_READ, IRP_MJ_WRITE, and IRP_MJ_INTERNAL_DEVICE_CONTROL handlers.
+        // Many disk-access BYOVD drivers expose raw sector R/W via IRP_MJ_READ/WRITE,
+        // and some expose kernel-facing IOCTL primitives via IRP_MJ_INTERNAL_DEVICE_CONTROL.
         List<Map<String, Object>> rwHandlers = findRwHandlers(driverEntry);
         out.put("rw_handlers", rwHandlers);
 
-        Map<String, Object> verdict = computeVerdict(devices, dispatcher, rwHandlers);
+        // Detect kernel callback registrations: PsSetCreateProcessNotifyRoutine,
+        // CmRegisterCallback, etc. These indicate the driver hooks kernel events
+        // beyond just responding to IOCTLs.
+        List<Map<String, Object>> callbacks = findCallbackRegistrations();
+        out.put("kernel_callbacks", callbacks);
+
+        Map<String, Object> verdict = computeVerdict(devices, dispatcher, rwHandlers, callbacks);
         out.put("verdict", verdict.get("verdict"));
         out.put("verdict_reason", verdict.get("reason"));
         out.put("analysis_errors", analysisErrors);
@@ -532,8 +568,8 @@ public class ByovdTriage extends GhidraScript {
             }
         } catch (Exception ignored) {}
 
-        int[] slots  = {readSlotOffset, writeSlotOffset};
-        String[] names = {"IRP_MJ_READ", "IRP_MJ_WRITE"};
+        int[] slots  = {readSlotOffset, writeSlotOffset, internalDispatchSlotOffset};
+        String[] names = {"IRP_MJ_READ", "IRP_MJ_WRITE", "IRP_MJ_INTERNAL_DEVICE_CONTROL"};
         for (int i = 0; i < slots.length; i++) {
             final int slot = slots[i];
             for (Function candidate : candidates) {
@@ -568,11 +604,81 @@ public class ByovdTriage extends GhidraScript {
     }
 
     // ===================================================================
+    //  Kernel callback registration detection
+    // ===================================================================
+
+    // Maps API name → 0-based index of the callback function pointer argument.
+    // ObRegisterCallbacks is omitted: its arg is an OB_CALLBACK_REGISTRATION struct
+    // pointer, not a direct function pointer — resolving it would require a deeper
+    // struct layout walk that's fragile without type info.
+    private static final String[][] CALLBACK_REG_APIS = {
+        {"PsSetCreateProcessNotifyRoutine",          "0", "ProcessNotify"},
+        {"PsSetCreateProcessNotifyRoutineEx",        "0", "ProcessNotifyEx"},
+        {"PsSetCreateProcessNotifyRoutineEx2",       "1", "ProcessNotifyEx2"},
+        {"PsSetCreateThreadNotifyRoutine",           "0", "ThreadNotify"},
+        {"PsSetCreateThreadNotifyRoutineEx",         "0", "ThreadNotifyEx"},
+        {"PsSetLoadImageNotifyRoutine",              "0", "LoadImageNotify"},
+        {"PsSetLoadImageNotifyRoutineEx",            "0", "LoadImageNotifyEx"},
+        {"CmRegisterCallback",                       "0", "RegistryCallback"},
+        {"CmRegisterCallbackEx",                     "0", "RegistryCallbackEx"},
+        {"KeRegisterBugCheckCallback",               "1", "BugCheckCallback"},
+        {"KeRegisterBugCheckReasonCallback",         "1", "BugCheckReasonCallback"},
+        {"ExRegisterCallback",                       "1", "ExCallback"},
+        {"IoRegisterFsRegistrationChange",           "1", "FsChangeNotify"},
+        {"IoRegisterFsRegistrationChangeMountAware", "1", "FsChangeMountAwareNotify"},
+    };
+
+    private List<Map<String, Object>> findCallbackRegistrations() {
+        List<Map<String, Object>> results = new ArrayList<>();
+        for (String[] entry : CALLBACK_REG_APIS) {
+            String apiName  = entry[0];
+            int    argIdx   = Integer.parseInt(entry[1]);
+            String label    = entry[2];
+
+            for (Address callSite : findCallSites(apiName)) {
+                Function container = getFunctionContaining(callSite);
+                if (container == null) continue;
+
+                ResolvedCall rc = resolveCallArgs(container, callSite);
+                Long cbPtr = rc.arg(argIdx);
+                if (cbPtr == null || cbPtr == 0) {
+                    Map<String, Object> hit = new LinkedHashMap<>();
+                    hit.put("api", apiName);
+                    hit.put("call_site", addr(callSite));
+                    hit.put("callback_address", null);
+                    hit.put("callback_label", label + "_unresolved");
+                    hit.put("registered_from", container.getName());
+                    results.add(hit);
+                    continue;
+                }
+
+                Address cbAddr = null;
+                try { cbAddr = toAddr(cbPtr); } catch (Exception ignored) {}
+                Function cbFn = cbAddr != null ? getFunctionAt(cbAddr) : null;
+                if (cbFn == null && cbAddr != null)
+                    cbFn = createFunction(cbAddr, label);
+
+                Map<String, Object> hit = new LinkedHashMap<>();
+                hit.put("api", apiName);
+                hit.put("call_site", addr(callSite));
+                hit.put("callback_address", cbAddr != null ? addr(cbAddr) : null);
+                hit.put("callback_label", label);
+                hit.put("callback_name", cbFn != null ? cbFn.getName() : null);
+                hit.put("registered_from", container.getName());
+                hit.put("sinks", cbFn != null ? tracedSinks(cbFn) : new ArrayList<>());
+                results.add(hit);
+            }
+        }
+        return results;
+    }
+
+    // ===================================================================
     //  Verdict synthesis
     // ===================================================================
     private Map<String, Object> computeVerdict(List<Map<String, Object>> devices,
                                                 Map<String, Object> dispatcher,
-                                                List<Map<String, Object>> rwHandlers) {
+                                                List<Map<String, Object>> rwHandlers,
+                                                List<Map<String, Object>> callbacks) {
         Map<String, Object> v = new LinkedHashMap<>();
         boolean permissive = devices.stream().anyMatch(d ->
             "world_writable".equals(d.get("sddl_verdict"))
@@ -595,7 +701,7 @@ public class ByovdTriage extends GhidraScript {
             return sinks != null && sinks.stream().anyMatch(s -> "high".equals(s.get("severity")));
         });
 
-        // Also count high sinks from IRP_MJ_READ / IRP_MJ_WRITE handlers.
+        // High/medium sinks from IRP_MJ_READ / IRP_MJ_WRITE / IRP_MJ_INTERNAL_DEVICE_CONTROL.
         boolean rw_anyHighSink = rwHandlers.stream().anyMatch(h -> {
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> sinks = (List<Map<String, Object>>) h.get("sinks");
@@ -608,25 +714,38 @@ public class ByovdTriage extends GhidraScript {
                 "medium".equals(s.get("severity")) || "high".equals(s.get("severity")));
         });
 
-        boolean anyHighSink = ioctl_anyHighSink || rw_anyHighSink;
+        // Kernel callbacks that themselves reach high-severity sinks are notable
+        // (e.g., a ProcessNotify that calls MmCopyMemory is suspicious).
+        boolean cb_anyHighSink = callbacks.stream().anyMatch(cb -> {
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> sinks = (List<Map<String, Object>>) cb.get("sinks");
+            return sinks != null && sinks.stream().anyMatch(s -> "high".equals(s.get("severity")));
+        });
+
+        boolean anyHighSink = ioctl_anyHighSink || rw_anyHighSink || cb_anyHighSink;
 
         String verdict, reason;
         if (permissive && hasMethodNeitherWithHigh) {
             verdict = "critical";
             reason = "non-admin-accessible device + METHOD_NEITHER IOCTL reaches a high-severity sink";
-        } else if (anyHighSink && (!ioctls.isEmpty() || !rwHandlers.isEmpty())) {
+        } else if (anyHighSink && (!ioctls.isEmpty() || !rwHandlers.isEmpty() || !callbacks.isEmpty())) {
             verdict = "high";
-            if (rw_anyHighSink && !ioctl_anyHighSink) {
-                reason = "IRP_MJ_READ/WRITE handler reaches a high-severity disk-access sink";
+            if (cb_anyHighSink && !ioctl_anyHighSink && !rw_anyHighSink) {
+                reason = "kernel callback routine reaches a high-severity sink";
+            } else if (rw_anyHighSink && !ioctl_anyHighSink) {
+                reason = "IRP_MJ_READ/WRITE/INTERNAL_DEVICE_CONTROL handler reaches a high-severity sink";
             } else {
                 reason = "dispatcher reaches a high-severity sink (admin-only device still BYOVD-usable post-admin)";
             }
         } else if (rw_anyMediumSink) {
             verdict = "high";
-            reason = "IRP_MJ_READ/WRITE handler reaches disk-access sinks (raw sector R/W primitive)";
+            reason = "IRP_MJ_READ/WRITE/INTERNAL_DEVICE_CONTROL handler reaches disk-access sinks (raw sector R/W primitive)";
         } else if ((dispatcher != null && !ioctls.isEmpty()) || !rwHandlers.isEmpty()) {
             verdict = "medium";
             reason = "dispatcher or R/W handler found but no high-severity sinks reachable within depth 3";
+        } else if (!callbacks.isEmpty()) {
+            verdict = "medium";
+            reason = "kernel callback registrations detected (" + callbacks.size() + " callback(s)); manual review recommended";
         } else if (!analysisErrors.isEmpty()) {
             verdict = "inconclusive";
             reason = "analysis incomplete: " + String.join("; ", analysisErrors);

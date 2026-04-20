@@ -13,7 +13,7 @@ L2="$ROOT/results/layer2_yara.json"
 L3="$ROOT/results/layer3_capa.json"
 OUT="$ROOT/results/layer4_ghidra.json"
 LOGDIR="$ROOT/results/layer4_logs"
-GHIDRA_THREADS="${PIPELINE_GHIDRA_THREADS:-8}"
+GHIDRA_THREADS="${PIPELINE_GHIDRA_THREADS:-2}"
 
 if [ ! -x "$ANALYZE" ]; then
   echo "Ghidra analyzeHeadless not found: $ANALYZE" >&2

@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 INV="${PIPELINE_INVENTORY:-$ROOT/triage/inventory.csv}"
 CAPA="$ROOT/tools/capa/capa"
 OUT="$ROOT/results/layer3_capa.json"
-CAPA_THREADS="${PIPELINE_CAPA_THREADS:-8}"
+CAPA_THREADS="${PIPELINE_CAPA_THREADS:-2}"
 
 if [ ! -f "$INV" ]; then
   echo "inventory missing: $INV (run 01_inventory.sh first)" >&2

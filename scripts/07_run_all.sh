@@ -103,5 +103,15 @@ echo "Running layer 5: Yara Signature Generation"
 echo "Running layer 6: Dynamic Emulation"
 "$PYTHON_BIN" "$SCRIPTS/11_emulate_poc.py" || true
 
+# Layer 5 (Binja deep static) runs AFTER Ghidra (layer 4) and emulation (layer 6)
+# so it can consume their outputs as enrichment context.
+# Set BINJA_PATH if binaryninja is not on $PATH.
+if command -v binaryninja >/dev/null 2>&1 || [ -n "${BINJA_PATH:-}" ]; then
+  run_layer "layer5_binja" "$ROOT/results/layer5_binja.json" \
+    "$PYTHON_BIN" "$SCRIPTS/12_binja.py" --inventory "$INV"
+else
+  echo "layer5_binja: skip (binaryninja not found; set BINJA_PATH to enable)"
+fi
+
 "$PYTHON_BIN" "$SCRIPTS/99_aggregate.py"
 echo "pipeline run complete"

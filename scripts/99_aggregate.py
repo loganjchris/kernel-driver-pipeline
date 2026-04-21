@@ -68,11 +68,12 @@ def main():
     l2 = index_by_identity(load_json("layer2_yara.json", []))
     l3 = index_by_identity(load_json("layer3_capa.json", []))
     l4 = index_by_identity(load_json("layer4_ghidra.json", []))
+    l5 = index_by_identity(load_json("layer5_binja.json", []))
     l6 = index_by_identity(load_json("layer6_emulation.json", []))
     auth = index_by_identity(load_json("authenticode.json", []))
 
     # Merge per-driver records.
-    ids = set(l1) | set(l2) | set(l3) | set(l4) | set(l6) | set(auth)
+    ids = set(l1) | set(l2) | set(l3) | set(l4) | set(l5) | set(l6) | set(auth)
     ids |= {f"sha:{sha}" for sha in inv_by_sha.keys()}
     ids |= {
         f"path:{path}"
@@ -85,6 +86,7 @@ def main():
         l2_item = l2.get(driver_id) or {}
         l3_item = l3.get(driver_id) or {}
         l4_item = l4.get(driver_id)
+        l5_item = l5.get(driver_id)
         l6_item = l6.get(driver_id)
         auth_item = auth.get(driver_id) or {}
 
@@ -93,6 +95,7 @@ def main():
             or l2_item.get("sha256")
             or l3_item.get("sha256")
             or (l4_item or {}).get("sha256")
+            or (l5_item or {}).get("sha256")
             or (l6_item or {}).get("sha256")
             or auth_item.get("sha256")
         )
@@ -101,6 +104,7 @@ def main():
             or l2_item.get("path")
             or l3_item.get("path")
             or (l4_item or {}).get("path")
+            or (l5_item or {}).get("path")
             or (l6_item or {}).get("path")
             or auth_item.get("path")
         )
@@ -119,6 +123,7 @@ def main():
             "l2_matches": l2_item.get("matches", ""),
             "l3_rules": extract_capa_rules(l3_item),
             "l4": l4_item,
+            "l5": l5_item,
             "l6": l6_item,
             "auth_status": auth_item.get("status", ""),
         }
@@ -189,6 +194,11 @@ def score(row):
         for d in row["l4"].get("devices") or []:
             if d.get("sddl_verdict") == "world_writable": s += 10
             elif d.get("sddl_verdict") == "authenticated_users": s += 5
+    # Binja taint violations boost score
+    if row.get("l5"):
+        findings = (row["l5"] or {}).get("binja_findings", [])
+        s += 8 * sum(1 for f in findings if f.get("severity") in ("Critical", "High") and f.get("type") == "Taint_Violation")
+        s += 3 * sum(1 for f in findings if f.get("type") == "IOCTL_Discovery")
     return s
 
 
@@ -254,6 +264,22 @@ def write_report(drivers):
                                  f"(**{dev.get('sddl_verdict')}**)")
             lines.append(f"- Verdict reason: {(d['l4'] or {}).get('verdict_reason','-')}")
             lines.append("")
+
+            # Binary Ninja deep-analysis findings
+            l5 = d.get("l5") or {}
+            binja_findings = l5.get("binja_findings", [])
+            taint_violations = [f for f in binja_findings if f.get("type") == "Taint_Violation"]
+            ioctl_codes = [f.get("value") for f in binja_findings if f.get("type") == "IOCTL_Discovery"]
+            if taint_violations or ioctl_codes:
+                lines.append("**Binary Ninja Analysis:**")
+                if ioctl_codes:
+                    lines.append(f"- IOCTL codes discovered: {', '.join(f'`{c}`' for c in ioctl_codes)}")
+                for tv in taint_violations:
+                    lines.append(
+                        f"- ⚠️ Taint violation @ `{tv.get('address', '?')}` "
+                        f"→ `{tv.get('sink', '?')}` ({tv.get('severity', '?')})")
+                lines.append("")
+
             lines.append("| IOCTL code | Method | Handler | Confidence | Sinks reached |")
             lines.append("|---|---|---|---|---|")
             for fn in d["vuln_functions"]:
@@ -290,16 +316,17 @@ def write_report(drivers):
     # ---- Section 3: full driver inventory ----
     lines.append("## 3. All drivers\n")
     lines.append("Complete inventory view across all verdicts and analysis layers.\n")
-    lines.append("| Driver | Vendor | Verdict | Risk | L1 | L2 rules | L3 rules | L4 analyzed | L6 proven |")
-    lines.append("|---|---|---|---|---|---|---|---|---|")
+    lines.append("| Driver | Vendor | Verdict | Risk | L1 | L2 rules | L3 rules | L4 analyzed | L5 binja | L6 proven |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|")
     for d in drivers:
         name = pathlib.Path(d["path"]).name if d["path"] else "<unknown>"
         l2_count = count_yara_rule_matches(d["l2_matches"])
         l4_analyzed = "yes" if d["l4"] else "no"
+        l5_analyzed = "yes" if d.get("l5") else "-"
         proven = "yes" if (d.get("l6") or {}).get("proven") else ("no" if d.get("l6") else "-")
         lines.append(
             f"| `{name}` | {d['vendor']} | {d['verdict']} | {d['risk_score']} "
-            f"| {d['l1_score']} | {l2_count} | {len(d['l3_rules'])} | {l4_analyzed} | {proven} |"
+            f"| {d['l1_score']} | {l2_count} | {len(d['l3_rules'])} | {l4_analyzed} | {l5_analyzed} | {proven} |"
         )
     lines.append("")
 
@@ -323,6 +350,7 @@ def write_report(drivers):
     lines.append(f"- Layer 2 (YARA):    {sum(1 for d in drivers if d['l2_matches'])}/{len(drivers)} drivers with matches")
     lines.append(f"- Layer 3 (capa):    {sum(1 for d in drivers if d['l3_rules'])}/{len(drivers)} drivers with driver-relevant rules")
     lines.append(f"- Layer 4 (Ghidra):  {sum(1 for d in drivers if d['l4'])}/{len(drivers)} drivers analyzed")
+    lines.append(f"- Layer 5 (Binja):   {sum(1 for d in drivers if d.get('l5'))}/{len(drivers)} drivers analyzed")
     lines.append(f"- Layer 6 (Emulation): {sum(1 for d in drivers if (d.get('l6') or {}).get('proven'))}/{sum(1 for d in drivers if d.get('l6'))} drivers proven dynamically")
     lines.append("")
 

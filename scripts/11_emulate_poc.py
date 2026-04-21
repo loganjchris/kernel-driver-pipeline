@@ -4,7 +4,10 @@ Layer 6: Dynamic verification of BYOVD vulnerabilities using Speakeasy.
 This script provides the scaffolding to emulate a vulnerable driver and dispatch
 an IOCTL to prove reachability of dangerous kernel sinks.
 """
+import argparse
+import csv
 import json
+import os
 import pathlib
 import sys
 
@@ -33,7 +36,8 @@ def hook_MmMapIoSpace(emu, api_name, func, argc, argv):
     # Check if the physical address matches our tainted input buffer
     if phys_addr == TAINT_PHYSICAL_ADDR:
         print("    [VULNERABILITY PROVEN] Attacker-controlled physical address reached MmMapIoSpace!")
-        emu.set_user_data("vuln_proven", True)
+        global VULN_PROVEN
+        VULN_PROVEN = True
         
     # Return a dummy kernel virtual address
     return 0xFFFFAA0000000000
@@ -45,7 +49,8 @@ def hook_RtlCopyMemory(emu, api_name, func, argc, argv):
     # Simple taint check for arbitrary write
     if dst == TAINT_PHYSICAL_ADDR or src == TAINT_PHYSICAL_ADDR:
         print(f"\n[!] EMULATOR TRAPPED RtlCopyMemory/memcpy!")
-        emu.set_user_data("vuln_proven", True)
+        global VULN_PROVEN
+        VULN_PROVEN = True
     return dst
 
 # Privilege Spoofing Hooks
@@ -64,8 +69,9 @@ def emulate_driver(driver_path, ioctl_code, method, handler_addr, arch):
     se_arch = 'amd64' if is_x64 else 'x86'
     ptr_size = 8 if is_x64 else 4
     
-    se = speakeasy.Speakeasy(arch=se_arch)
-    se.set_user_data("vuln_proven", False)
+    se = speakeasy.Speakeasy()
+    global VULN_PROVEN
+    VULN_PROVEN = False
     
     # Hook dangerous sinks
     se.add_api_hook(hook_MmMapIoSpace, "ntoskrnl.exe", "MmMapIoSpace")
@@ -152,9 +158,43 @@ def emulate_driver(driver_path, ioctl_code, method, handler_addr, arch):
     except Exception as e:
         print(f"[-] Emulation halted during IOCTL dispatch: {e}")
         
-    return se.get_user_data("vuln_proven")
+    return VULN_PROVEN
+
+def load_existing(path):
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text())
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+    except Exception:
+        pass
+    return []
+
+def merge_by_identity(old, new):
+    merged = {}
+    for item in old + new:
+        p = item.get("path")
+        if p:
+            merged[p] = item
+    return list(merged.values())
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--inventory",
+        default=os.environ.get("PIPELINE_INVENTORY", str(ROOT / "triage" / "inventory.csv")),
+        help="path to inventory.csv",
+    )
+    args = parser.parse_args()
+
+    inv = pathlib.Path(args.inventory)
+    target_paths = set()
+    if inv.exists():
+        with inv.open(newline="") as handle:
+            for row in csv.DictReader(handle):
+                target_paths.add(row["path"])
+
     if not L4_OUT.exists():
         print(f"Layer 4 output not found at {L4_OUT}. Run 05_ghidra.sh first.")
         return
@@ -166,51 +206,66 @@ def main():
             print("Failed to parse layer4_ghidra.json")
             return
 
-    emulation_results = []
+    existing = load_existing(OUT)
+    done_paths = {item.get("path") for item in existing if item.get("path")}
+    new_results = []
     
-    for res in results:
-        verdict = res.get("verdict")
-        if verdict not in ("critical", "high"):
-            continue
-            
-        path = res.get("path")
-        arch = res.get("arch", "x86_64")
-        
-        dispatcher = res.get("dispatcher")
-        if not dispatcher or not dispatcher.get("ioctls"):
-            continue
-            
-        driver_proven = False
-        for ioctl in dispatcher.get("ioctls"):
-            code = ioctl.get("code")
-            method = ioctl.get("decoded", {}).get("method", "")
-            handler = ioctl.get("handler")
-            
-            if not handler:
+    try:
+        for res in results:
+            path = res.get("path")
+            if path not in target_paths:
+                continue
+            if path in done_paths:
                 continue
                 
-            proven = emulate_driver(path, code, method, handler, arch)
-            if proven:
-                driver_proven = True
-                print(f"[+] Successfully proven exploit path for IOCTL {code} in {pathlib.Path(path).name}!")
-                emulation_results.append({
-                    "path": path,
-                    "ioctl_code": code,
-                    "method": method,
-                    "proven": True
-                })
-                break # Move to next driver once we prove one primitive
+            verdict = res.get("verdict")
+            if verdict not in ("critical", "high"):
+                continue
                 
-        if not driver_proven:
-            print(f"[-] Could not prove exploit path for {pathlib.Path(path).name}.")
-
-    if emulation_results:
-        OUT.parent.mkdir(parents=True, exist_ok=True)
-        with OUT.open("w") as f:
-            json.dump(emulation_results, f, indent=2)
-        print(f"\nlayer 6: Emulation finished. {len(emulation_results)} proven vulnerabilities → {OUT}")
-    else:
-        print("\nlayer 6: No vulnerabilities definitively proven.")
+            arch = res.get("arch", "x86_64")
+            dispatcher = res.get("dispatcher")
+            if not dispatcher or not dispatcher.get("ioctls"):
+                continue
+                
+            driver_proven = False
+            for ioctl in dispatcher.get("ioctls"):
+                code = ioctl.get("code")
+                method = ioctl.get("decoded", {}).get("method", "")
+                handler = ioctl.get("handler")
+                
+                if not handler:
+                    continue
+                    
+                proven = emulate_driver(path, code, method, handler, arch)
+                if proven:
+                    driver_proven = True
+                    print(f"[+] Successfully proven exploit path for IOCTL {code} in {pathlib.Path(path).name}!")
+                    new_results.append({
+                        "path": path,
+                        "ioctl_code": code,
+                        "method": method,
+                        "proven": True
+                    })
+                    break # Move to next driver once we prove one primitive
+                    
+            if not driver_proven:
+                print(f"[-] Could not prove exploit path for {pathlib.Path(path).name}.")
+                new_results.append({
+                    "path": path,
+                    "proven": False
+                })
+    except KeyboardInterrupt:
+        print("\n[!] Emulation interrupted by user. Saving progress...")
+    finally:
+        merged_results = merge_by_identity(existing, new_results)
+    
+        if merged_results:
+            OUT.parent.mkdir(parents=True, exist_ok=True)
+            with OUT.open("w") as f:
+                json.dump(merged_results, f, indent=2)
+            print(f"\nlayer 6: Emulation finished. {len(new_results)} newly processed -> {OUT}")
+        else:
+            print("\nlayer 6: No vulnerabilities definitively proven.")
 
 if __name__ == "__main__":
     main()

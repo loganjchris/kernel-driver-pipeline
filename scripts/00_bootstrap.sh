@@ -36,7 +36,7 @@ if ! command -v unzip >/dev/null 2>&1; then
 fi
 
 python3 -m venv tools/venv
-tools/venv/bin/pip install pefile yara-python capstone speakeasy-emu
+tools/venv/bin/pip install pefile yara-python capstone speakeasy-emulator
 
 CAPA_VER="v7.4.0"
 CAPA_ZIP="/tmp/capa-${CAPA_VER}-linux.zip"

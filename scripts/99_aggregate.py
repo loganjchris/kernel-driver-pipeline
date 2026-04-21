@@ -68,10 +68,11 @@ def main():
     l2 = index_by_identity(load_json("layer2_yara.json", []))
     l3 = index_by_identity(load_json("layer3_capa.json", []))
     l4 = index_by_identity(load_json("layer4_ghidra.json", []))
+    l6 = index_by_identity(load_json("layer6_emulation.json", []))
     auth = index_by_identity(load_json("authenticode.json", []))
 
     # Merge per-driver records.
-    ids = set(l1) | set(l2) | set(l3) | set(l4) | set(auth)
+    ids = set(l1) | set(l2) | set(l3) | set(l4) | set(l6) | set(auth)
     ids |= {f"sha:{sha}" for sha in inv_by_sha.keys()}
     ids |= {
         f"path:{path}"
@@ -84,6 +85,7 @@ def main():
         l2_item = l2.get(driver_id) or {}
         l3_item = l3.get(driver_id) or {}
         l4_item = l4.get(driver_id)
+        l6_item = l6.get(driver_id)
         auth_item = auth.get(driver_id) or {}
 
         sha = (
@@ -91,6 +93,7 @@ def main():
             or l2_item.get("sha256")
             or l3_item.get("sha256")
             or (l4_item or {}).get("sha256")
+            or (l6_item or {}).get("sha256")
             or auth_item.get("sha256")
         )
         path = (
@@ -98,6 +101,7 @@ def main():
             or l2_item.get("path")
             or l3_item.get("path")
             or (l4_item or {}).get("path")
+            or (l6_item or {}).get("path")
             or auth_item.get("path")
         )
 
@@ -115,6 +119,7 @@ def main():
             "l2_matches": l2_item.get("matches", ""),
             "l3_rules": extract_capa_rules(l3_item),
             "l4": l4_item,
+            "l6": l6_item,
             "auth_status": auth_item.get("status", ""),
         }
         row["verdict"] = classify(row)
@@ -234,7 +239,8 @@ def write_report(drivers):
         lines.append("_None found._\n")
     else:
         for d in hits:
-            lines.append(f"### `{pathlib.Path(d['path']).name}`  — **{d['verdict'].upper()}**  (risk {d['risk_score']})\n")
+            proven_msg = " 🟢 **[BYOVD PROVEN DYNAMICALLY]**" if (d.get("l6") or {}).get("proven") else ""
+            lines.append(f"### `{pathlib.Path(d['path']).name}`  — **{d['verdict'].upper()}**  (risk {d['risk_score']}){proven_msg}\n")
             lines.append(f"- Path: `{d['path']}`")
             lines.append(f"- Vendor: `{d['vendor']}`")
             lines.append(f"- SHA256: `{d['sha256']}`")
@@ -267,31 +273,33 @@ def write_report(drivers):
     if not any_sink:
         lines.append("_No drivers had any reachable dangerous sinks._\n")
     else:
-        lines.append("| Driver | Vendor | Verdict | Risk | Unique sinks |")
-        lines.append("|---|---|---|---|---|")
+        lines.append("| Driver | Vendor | Verdict | Risk | Unique sinks | L6 Proven |")
+        lines.append("|---|---|---|---|---|---|")
         for d in any_sink:
             all_sinks = set()
             for fn in d["vuln_functions"]:
                 for s in fn["sinks"]:
                     all_sinks.add(f"{s['name']}({s['severity']})")
+            proven = "✅ Yes" if (d.get("l6") or {}).get("proven") else ("❌ No" if d.get("l6") else "-")
             lines.append(
                 f"| `{pathlib.Path(d['path']).name}` | {d['vendor']} "
                 f"| {d['verdict']} | {d['risk_score']} "
-                f"| {', '.join(sorted(all_sinks))} |")
+                f"| {', '.join(sorted(all_sinks))} | {proven} |")
         lines.append("")
 
     # ---- Section 3: full driver inventory ----
     lines.append("## 3. All drivers\n")
     lines.append("Complete inventory view across all verdicts and analysis layers.\n")
-    lines.append("| Driver | Vendor | Verdict | Risk | L1 | L2 rules | L3 rules | L4 analyzed |")
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lines.append("| Driver | Vendor | Verdict | Risk | L1 | L2 rules | L3 rules | L4 analyzed | L6 proven |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
     for d in drivers:
         name = pathlib.Path(d["path"]).name if d["path"] else "<unknown>"
         l2_count = count_yara_rule_matches(d["l2_matches"])
         l4_analyzed = "yes" if d["l4"] else "no"
+        proven = "yes" if (d.get("l6") or {}).get("proven") else ("no" if d.get("l6") else "-")
         lines.append(
             f"| `{name}` | {d['vendor']} | {d['verdict']} | {d['risk_score']} "
-            f"| {d['l1_score']} | {l2_count} | {len(d['l3_rules'])} | {l4_analyzed} |"
+            f"| {d['l1_score']} | {l2_count} | {len(d['l3_rules'])} | {l4_analyzed} | {proven} |"
         )
     lines.append("")
 
@@ -315,6 +323,7 @@ def write_report(drivers):
     lines.append(f"- Layer 2 (YARA):    {sum(1 for d in drivers if d['l2_matches'])}/{len(drivers)} drivers with matches")
     lines.append(f"- Layer 3 (capa):    {sum(1 for d in drivers if d['l3_rules'])}/{len(drivers)} drivers with driver-relevant rules")
     lines.append(f"- Layer 4 (Ghidra):  {sum(1 for d in drivers if d['l4'])}/{len(drivers)} drivers analyzed")
+    lines.append(f"- Layer 6 (Emulation): {sum(1 for d in drivers if (d.get('l6') or {}).get('proven'))}/{sum(1 for d in drivers if d.get('l6'))} drivers proven dynamically")
     lines.append("")
 
     # ---- Section 6: caveats ----
@@ -323,6 +332,8 @@ def write_report(drivers):
                  "It does **not** confirm attacker-controlled data reaches the sink — "
                  "only that the sink is called somewhere downstream of the dispatcher. "
                  "Confirm by hand per `DRIVER_ANALYSIS_PIPELINE_PLAN.md`, §Layer 4 / Manual confirmation workflow.")
+    lines.append("- Layer 6 (Speakeasy) performs dynamic execution to definitively prove exploitability "
+                 "(e.g., reaching MmMapIoSpace with attacker-controlled addresses). If proven, the driver is a confirmed BYOVD.")
     lines.append("- `attacker_controlled_args: unknown` in Layer 4 output means taint tracking was not performed; "
                  "manual review required.")
     lines.append("- Drivers with `inconclusive` verdicts failed one or more analysis steps "

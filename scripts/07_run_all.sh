@@ -97,5 +97,11 @@ run_layer "layer3_capa" "$ROOT/results/layer3_capa.json" bash "$SCRIPTS/04_capa.
 run_layer "layer4_ghidra" "$ROOT/results/layer4_ghidra.json" bash "$SCRIPTS/05_ghidra.sh"
 run_layer "authenticode" "$ROOT/results/authenticode.json" bash "$SCRIPTS/06_authenticode.sh"
 
+echo "Running layer 5: Yara Signature Generation"
+"$PYTHON_BIN" "$SCRIPTS/10_yara_generator.py" || true
+
+echo "Running layer 6: Dynamic Emulation"
+"$PYTHON_BIN" "$SCRIPTS/11_emulate_poc.py" || true
+
 "$PYTHON_BIN" "$SCRIPTS/99_aggregate.py"
 echo "pipeline run complete"

@@ -74,6 +74,8 @@ bash 03_yara.sh
 bash 04_capa.sh
 bash 05_ghidra.sh
 bash 06_authenticode.sh
+"$(realpath ../tools/venv/bin/python)" 10_yara_generator.py
+"$(realpath ../tools/venv/bin/python)" 11_emulate_poc.py
 "$(realpath ../tools/venv/bin/python)" 99_aggregate.py
 ```
 
@@ -83,12 +85,16 @@ bash 06_authenticode.sh
 - `pipeline/results/layer2_yara.json`
 - `pipeline/results/layer3_capa.json`
 - `pipeline/results/layer4_ghidra.json`
+- `pipeline/results/layer5_yara.json` (also outputs `.yar` files to `pipeline/results/yara_signatures/`)
+- `pipeline/results/layer6_emulation.json`
 - `pipeline/results/authenticode.json`
 - `pipeline/results/report.md`
 
 ## Notes
 
-- Layer 4 consumes Layers 1-3 outputs to select candidates.
+- Layer 4 (Ghidra) consumes Layers 1-3 outputs to select candidates.
+- Layer 5 generates custom Yara signatures for high/critical findings from Layer 4.
+- Layer 6 uses the Speakeasy emulator to dynamically execute high/critical findings from Layer 4 and verify if they lead to kernel privileges (e.g., via arbitrary physical memory mapping/writing).
 - `99_aggregate.py` merges available outputs; missing optional outputs are handled.
 - Check `pipeline/results/layer4_logs/` for per-driver Ghidra run logs.
 - Layer outputs now include `sha256` and merge incrementally so repeated runs avoid reprocessing.
